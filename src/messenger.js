@@ -2,12 +2,6 @@
 
 const { loginAsync } = require("@dongdev/fca-unofficial");
 
-const START_MESSAGES = [
-  "تم بدء صيانة المحرك.. 🌐",
-  "جاري قراءة مستوى الاتصال.🤖",
-  "الشبكة جيدة و الرد قابل بدء تشغيل المحرك كوازار.📡"
-];
-
 const state = {
   ctx: null,
   api: null,
@@ -19,6 +13,10 @@ const state = {
   delay: 5,
   groups: [],
   selectedGroups: new Set(),
+  pausedThreads: new Set(),
+  targetUserID: "",
+  receivedCount: 0,
+  sentCount: 0,
   activity: [],
   timers: new Map(),
   processedMessages: new Set(),
@@ -62,8 +60,8 @@ function safeError(error) {
 }
 
 function clearPendingReplies() {
-  for (const timer of state.timers.values()) {
-    clearTimeout(timer);
+  for (const pending of state.timers.values()) {
+    clearTimeout(pending.timer || pending);
   }
 
   state.timers.clear();
@@ -71,21 +69,27 @@ function clearPendingReplies() {
 
 function enqueueSend(text, threadID) {
   state.sending = state.sending.catch(() => {}).then(async () => {
+    const id = String(threadID);
+
     if (!state.api || !state.connected) {
       throw new Error("الحساب غير متصل");
     }
 
-    const characters = Array.from(String(text));
-    const chunkSize = 1800;
+    const selected = state.selectedGroups.has(id);
+    const privateTarget = state.targetUserID && id === state.targetUserID;
 
-    for (let i = 0; i < characters.length; i += chunkSize) {
-      const part = characters.slice(i, i + chunkSize).join("");
-      await state.api.sendMessage(part, threadID);
-
-      if (i + chunkSize < characters.length) {
-        await new Promise(resolve => setTimeout(resolve, 700));
-      }
+    if (!state.enabled || state.pausedThreads.has(id) ||
+        (!selected && !privateTarget)) {
+      return;
     }
+
+    const completeText = String(text);
+    if (!completeText.trim()) {
+      throw new Error("الرسالة فارغة");
+    }
+
+    await state.api.sendMessage(completeText, String(threadID));
+    state.sentCount++;
   });
 
   return state.sending;
@@ -178,13 +182,15 @@ async function connect(credentials) {
     const threads = await state.api.getThreadList(100, null, ["INBOX"]);
 
     state.groups = (Array.isArray(threads) ? threads : [])
-      .filter(thread => thread && thread.isGroup && thread.threadID)
+      .filter(thread => thread && thread.threadID)
       .map(thread => ({
         id: String(thread.threadID),
-        name: String(thread.name || "قروب بدون اسم")
+        name: String(thread.name || thread.threadID),
+        isGroup: Boolean(thread.isGroup),
+        type: thread.isGroup ? "group" : "private"
       }));
 
-    logActivity("تم الاتصال وتحميل القروبات.");
+    logActivity("تم الاتصال وتحميل المحادثات الخاصة والجماعية.");
     return state.groups;
   } catch (error) {
     logActivity(
@@ -220,13 +226,19 @@ function attachListener() {
     const threadID = String(event.threadID);
     const messageID = String(event.messageID);
 
-    if (!state.selectedGroups.has(threadID)) return;
+    const selected = state.selectedGroups.has(threadID);
+    const privateTarget = state.targetUserID &&
+      threadID === state.targetUserID;
+
+    if (!selected && !privateTarget) return;
+    if (state.pausedThreads.has(threadID)) return;
     if (typeof event.body !== "string" || !event.body.trim()) return;
 
     // منع تكرار الرسالة إذا أصدرتها المكتبة بأكثر من نوع حدث.
     if (state.processedMessages.has(messageID)) return;
 
     state.processedMessages.add(messageID);
+    state.receivedCount++;
 
     if (state.processedMessages.size > 2000) {
       const oldest = state.processedMessages.values().next().value;
@@ -238,17 +250,23 @@ function attachListener() {
       state.timers.delete(messageID);
 
       if (!state.enabled || !state.connected) return;
-      if (!state.selectedGroups.has(threadID)) return;
+      if (state.pausedThreads.has(threadID)) return;
+
+      const stillSelected = state.selectedGroups.has(threadID);
+      const stillTarget = state.targetUserID &&
+        threadID === state.targetUserID;
+
+      if (!stillSelected && !stillTarget) return;
 
       try {
         await enqueueSend(state.message, threadID);
-        logActivity("تم الرد على رسالة في قروب: " + threadID);
+        logActivity("تم إرسال رد كامل في المحادثة: " + threadID);
       } catch (error) {
         logActivity("تعذر إرسال الرد: " + safeError(error));
       }
     }, state.delay * 1000);
 
-    state.timers.set(messageID, timer);
+    state.timers.set(messageID, { timer, threadID });
   };
 
   mqtt.on("message", handleMessage);
@@ -287,6 +305,7 @@ async function start(options = {}) {
   const message = options.message;
   const delay = Number(options.delay);
   const selectedGroups = options.selectedGroups;
+  const targetUserID = String(options.targetUserID || "").trim();
 
   if (typeof message !== "string" || !message.trim() || message.length > 100000) {
     throw new Error("اكتب رسالة صحيحة لا تتجاوز 100000 حرف");
@@ -296,43 +315,35 @@ async function start(options = {}) {
     throw new Error("التأخير يجب أن يكون من 5 إلى 3600 ثانية");
   }
 
-  if (!Array.isArray(selectedGroups) || selectedGroups.length === 0) {
-    throw new Error("اختر قروبًا واحدًا على الأقل");
+  if (!Array.isArray(selectedGroups)) {
+    throw new Error("قائمة المحادثات غير صالحة");
   }
 
   const available = new Set(state.groups.map(group => group.id));
   const chosen = [...new Set(selectedGroups.map(String))];
 
   if (chosen.some(id => !available.has(id))) {
-    throw new Error("توجد قروبات غير صالحة في الاختيار");
+    throw new Error("توجد محادثات غير صالحة في الاختيار");
+  }
+
+  if (chosen.length === 0 && !/^\d{5,30}$/.test(targetUserID)) {
+    throw new Error("اختر محادثة واحدة أو أدخل ID شخص صحيحًا");
   }
 
   state.message = message;
   state.delay = delay;
   state.selectedGroups = new Set(chosen);
+  state.targetUserID = targetUserID;
 
   try {
-    // تشغيل مستمع MQTT أولًا.
     const mqtt = attachListener();
 
     logActivity("جاري انتظار جاهزية اتصال MQTT...");
-
-    // لا نرسل أي رسالة قبل حدث ready الحقيقي.
     await waitForMqttReady(mqtt);
 
     logActivity("اتصال MQTT جاهز.");
-
     state.enabled = true;
-
-    // رسائل البداية بعد التأكد من جاهزية الاتصال.
-    for (const groupID of chosen) {
-      for (const text of START_MESSAGES) {
-        await enqueueSend(text, groupID);
-        await new Promise(resolve => setTimeout(resolve, 1500));
-      }
-    }
-
-    logActivity("تم تشغيل الرد التلقائي للقروبات المختارة.");
+    logActivity("تم تشغيل الرد التلقائي للمحادثات المختارة.");
   } catch (error) {
     state.enabled = false;
     clearPendingReplies();
@@ -355,6 +366,33 @@ function stop() {
   logActivity("تم إيقاف الرد التلقائي.");
 }
 
+function setThreadPaused(threadID, paused) {
+  const id = String(threadID || "").trim();
+
+  if (!id) {
+    throw new Error("معرّف المحادثة غير صالح");
+  }
+
+  if (paused) {
+    state.pausedThreads.add(id);
+
+    // إلغاء الردود المؤجلة لهذه المحادثة فقط.
+    for (const [messageID, pending] of state.timers.entries()) {
+      if (String(pending.threadID) === id) {
+        clearTimeout(pending.timer);
+        state.timers.delete(messageID);
+      }
+    }
+
+    logActivity("تم إيقاف الرد في المحادثة: " + id);
+  } else {
+    state.pausedThreads.delete(id);
+    logActivity("تم استئناف الرد في المحادثة: " + id);
+  }
+
+  return status();
+}
+
 async function disconnect() {
   stop();
 
@@ -373,6 +411,8 @@ async function disconnect() {
   state.connected = false;
   state.groups = [];
   state.selectedGroups.clear();
+  state.pausedThreads.clear();
+  state.targetUserID = "";
   state.processedMessages.clear();
 
   logActivity("تم فصل الحساب.");
@@ -386,6 +426,10 @@ function status() {
     delay: state.delay,
     groups: state.groups,
     selectedGroups: [...state.selectedGroups],
+    pausedThreads: [...state.pausedThreads],
+    targetUserID: state.targetUserID,
+    receivedCount: state.receivedCount,
+    sentCount: state.sentCount,
     activity: state.activity.slice(-30).reverse()
   };
 }
@@ -394,6 +438,7 @@ module.exports = {
   connect,
   start,
   stop,
+  setThreadPaused,
   disconnect,
   status
 };

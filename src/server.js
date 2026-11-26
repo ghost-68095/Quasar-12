@@ -167,12 +167,31 @@ app.post("/api/start", auth, async (req, res) => {
     await messenger.start({
       message: req.body?.message,
       delay: req.body?.delay,
-      selectedGroups: req.body?.selectedGroups
+      selectedGroups: req.body?.selectedGroups,
+      targetUserID: req.body?.targetUserID
     });
 
     res.json({ success: true, status: messenger.status() });
   } catch (error) {
     res.status(400).json({ error: error.message || "تعذر التشغيل." });
+  }
+});
+
+app.post("/api/thread/pause", auth, (req, res) => {
+  try {
+    const status = messenger.setThreadPaused(req.body?.threadID, true);
+    res.json({ success: true, status });
+  } catch (error) {
+    res.status(400).json({ error: error.message || "تعذر إيقاف المحادثة." });
+  }
+});
+
+app.post("/api/thread/resume", auth, (req, res) => {
+  try {
+    const status = messenger.setThreadPaused(req.body?.threadID, false);
+    res.json({ success: true, status });
+  } catch (error) {
+    res.status(400).json({ error: error.message || "تعذر استئناف المحادثة." });
   }
 });
 

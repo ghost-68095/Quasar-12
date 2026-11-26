@@ -37,7 +37,7 @@ small{color:#8594ad}
 <main>
 <header>
 <h1>⚛ QUASAR MESSENGER</h1>
-<div class="sub">Automatic Group Reply Dashboard</div>
+<div class="sub">QUASAR Messenger • Private & Group Auto Reply</div>
 </header>
 
 <section id="login" class="card">
@@ -83,16 +83,22 @@ small{color:#8594ad}
 <textarea id="message" placeholder="اكتب أو الصق رسالتك كاملة هنا..."></textarea>
 <label>تأخير الرد بالثواني</label>
 <input id="delay" type="number" min="5" max="3600" value="5">
-<label class="group">
-<input id="enabled" type="checkbox">
-تفعيل الرد التلقائي
-</label>
-<p class="muted">لن يتم تفعيل الرد قبل اختيار قروب واحد على الأقل.</p>
+<label>ID الشخص للمراقبة في الخاص (اختياري)</label>
+<input id="targetUserID" type="text" inputmode="numeric" placeholder="أدخل Facebook ID للشخص">
+<div class="actions">
+<button onclick="startBot()">تشغيل البوت</button>
+<button class="danger" onclick="stopBot()">إيقاف البوت بالكامل</button>
+</div>
+<div class="actions">
+<span class="status">الرسائل المستقبلة: <b id="receivedCount">0</b></span>
+<span class="status">الردود المرسلة: <b id="sentCount">0</b></span>
+</div>
+<p class="muted">اختر المحادثات من القائمة أو أدخل ID الشخص للمراقبة في الخاص.</p>
 </div>
 
 <div class="card">
-<h2>قروبات Messenger</h2>
-<p class="muted">ستظهر هنا أسماء القروبات بعد نجاح ربط الحساب.</p>
+<h2>محادثات Messenger</h2>
+<p class="muted">اختر المحادثات الخاصة والجماعية. يمكنك إيقاف أو استئناف كل محادثة بشكل مستقل.</p>
 <div id="groups"><p class="muted">لم يتم تحميل القروبات بعد.</p></div>
 <button class="secondary" onclick="loadStatus()">تحديث القائمة</button>
 </div>
@@ -117,6 +123,7 @@ small{color:#8594ad}
 const $ = id => document.getElementById(id);
 let groups = [];
 let selected = [];
+let pausedThreads = [];
 
 async function api(url, options={}) {
   const r = await fetch(url, {
@@ -165,31 +172,34 @@ async function connectMessenger(){
       method: 'POST',
       body: JSON.stringify({ identifier: email, password, cookie })
     });
-
     $('connectionResult').textContent = 'تم الاتصال بنجاح.';
     $('messengerPassword').value = '';
     $('messengerCookie').value = '';
     await loadStatus();
   } catch (e) {
     $('connectionResult').textContent = e.message;
-
-    if (e.code === 'CHECKPOINT') {
-      $('checkpointLink').hidden = false;
-    }
+    if (e.code === 'CHECKPOINT') $('checkpointLink').hidden = false;
   }
 }
 
 async function loadStatus(){
   try{
     const d=await api('/api/status');
-    groups=d.groups;
-    selected=d.selectedGroups;
-    $('message').value=d.message;
-    $('delay').value=d.delay;
-    $('enabled').checked=d.enabled;
+    groups=d.groups || [];
+    selected=d.selectedGroups || [];
+    pausedThreads=d.pausedThreads || [];
+
+    $('message').value=d.message || '';
+    $('delay').value=d.delay || 5;
+    $('targetUserID').value=d.targetUserID || '';
+
     $('connection').textContent=d.connected?'متصل':'غير متصل';
     $('connection').className='status'+(d.connected?' on':'');
+    $('receivedCount').textContent=d.receivedCount || 0;
+    $('sentCount').textContent=d.sentCount || 0;
+
     renderGroups();
+
     $('activity').innerHTML=d.activity.length
       ?d.activity.map(x=>'<div class="entry">'+escapeHtml(x.message||'نشاط')+'</div>').join('')
       :'لا يوجد نشاط حتى الآن.';
@@ -202,33 +212,97 @@ async function loadStatus(){
 }
 
 function escapeHtml(s){
-  return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  return String(s).replace(/[&<>"']/g,c=>({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
 }
 
 function renderGroups(){
   $('groups').innerHTML=groups.length
-    ?groups.map(g=>`<label class="group"><input type="checkbox" value="${escapeHtml(g.id)}" ${selected.includes(g.id)?'checked':''} onchange="toggleGroup(this)"> ${escapeHtml(g.name)}</label>`).join('')
-    :'<p class="muted">لم يتم تحميل القروبات بعد.</p>';
+    ?groups.map(g=>{
+      const paused=pausedThreads.includes(g.id);
+      const checked=selected.includes(g.id);
+      const kind=g.type==='private'?'خاص':'مجموعة';
+      return `<div class="group" style="flex-wrap:wrap">
+        <input type="checkbox" value="${escapeHtml(g.id)}"
+          ${checked?'checked':''} onchange="toggleGroup(this)">
+        <span style="flex:1;min-width:120px">
+          ${escapeHtml(g.name)}
+          <small> • ${kind} • ID: ${escapeHtml(g.id)}</small>
+        </span>
+        <button class="${paused?'secondary':'danger'}"
+          onclick="${paused?'resumeThread':'pauseThread'}('${escapeHtml(g.id)}')">
+          ${paused?'استئناف':'إيقاف'}
+        </button>
+      </div>`;
+    }).join('')
+    :'<p class="muted">لم يتم تحميل المحادثات بعد.</p>';
 }
 
 function toggleGroup(el){
-  if(el.checked){if(!selected.includes(el.value))selected.push(el.value)}
-  else selected=selected.filter(x=>x!==el.value);
+  if(el.checked){
+    if(!selected.includes(el.value)) selected.push(el.value);
+  } else {
+    selected=selected.filter(x=>x!==el.value);
+  }
 }
 
-async function saveSettings(){
+async function startBot(){
   try{
-    const d=await api('/api/start',{
+    await api('/api/start',{
       method:'POST',
       body:JSON.stringify({
         message:$('message').value,
         delay:Number($('delay').value),
-        enabled:$('enabled').checked,
-        selectedGroups:selected
+        selectedGroups:selected,
+        targetUserID:$('targetUserID').value.trim()
       })
     });
-    $('result').textContent=d.success?'تم حفظ الإعدادات.':'تعذر الحفظ';
-  }catch(e){$('result').textContent=e.message}
+    $('result').textContent='تم تشغيل البوت بنجاح.';
+    await loadStatus();
+  }catch(e){
+    $('result').textContent=e.message;
+  }
+}
+
+async function stopBot(){
+  try{
+    await api('/api/stop',{method:'POST'});
+    $('result').textContent='تم إيقاف البوت بالكامل.';
+    await loadStatus();
+  }catch(e){
+    $('result').textContent=e.message;
+  }
+}
+
+async function pauseThread(threadID){
+  try{
+    await api('/api/thread/pause',{
+      method:'POST',
+      body:JSON.stringify({threadID})
+    });
+    $('result').textContent='تم إيقاف الرد في هذه المحادثة.';
+    await loadStatus();
+  }catch(e){
+    $('result').textContent=e.message;
+  }
+}
+
+async function resumeThread(threadID){
+  try{
+    await api('/api/thread/resume',{
+      method:'POST',
+      body:JSON.stringify({threadID})
+    });
+    $('result').textContent='تم استئناف الرد في هذه المحادثة.';
+    await loadStatus();
+  }catch(e){
+    $('result').textContent=e.message;
+  }
+}
+
+async function saveSettings(){
+  await startBot();
 }
 
 async function logout(){
@@ -236,7 +310,11 @@ async function logout(){
   location.reload();
 }
 
-api('/api/status').then(()=>{ $('login').style.display='none';$('dashboard').style.display='block';loadStatus() }).catch(()=>{});
+api('/api/status').then(()=>{
+  $('login').style.display='none';
+  $('dashboard').style.display='block';
+  loadStatus();
+}).catch(()=>{});
 </script>
 </body>
 </html>
