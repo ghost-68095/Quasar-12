@@ -15,6 +15,9 @@ const state = {
   selectedGroups: new Set(),
   pausedThreads: new Set(),
   targetUserID: "",
+  privateUserIDs: [],
+  pausedPrivateUsers: new Set(),
+  privateThreadMap: new Map(),
   receivedCount: 0,
   sentCount: 0,
   activity: [],
@@ -67,7 +70,7 @@ function clearPendingReplies() {
   state.timers.clear();
 }
 
-function enqueueSend(text, threadID) {
+function enqueueSend(text, threadID, privateOwner = '') {
   state.sending = state.sending.catch(() => {}).then(async () => {
     const id = String(threadID);
 
@@ -76,9 +79,11 @@ function enqueueSend(text, threadID) {
     }
 
     const selected = state.selectedGroups.has(id);
-    const privateTarget = state.targetUserID && id === state.targetUserID;
+    const owner = String(privateOwner || state.privateThreadMap.get(id) || "");
+    const privateTarget = Boolean(owner && state.privateUserIDs.includes(owner));
 
     if (!state.enabled || state.pausedThreads.has(id) ||
+        (privateTarget && state.pausedPrivateUsers.has(owner)) ||
         (!selected && !privateTarget)) {
       return;
     }
@@ -187,6 +192,9 @@ async function connect(credentials) {
         id: String(thread.threadID),
         name: String(thread.name || thread.threadID),
         isGroup: Boolean(thread.isGroup),
+        participantIDs: Array.isArray(thread.participantIDs)
+          ? thread.participantIDs.map(String)
+          : [],
         type: thread.isGroup ? "group" : "private"
       }));
 
@@ -226,12 +234,40 @@ function attachListener() {
     const threadID = String(event.threadID);
     const messageID = String(event.messageID);
 
-    const selected = state.selectedGroups.has(threadID);
-    const privateTarget = state.targetUserID &&
-      threadID === state.targetUserID;
+    const senderID = String(event.senderID);
 
-    if (!selected && !privateTarget) return;
+    // لا نسمح باعتبار أي قروب محادثة خاصة لمجرد تطابق ID المرسل.
+    const knownThread = state.groups.find(group => group.id === threadID);
+    const isKnownPrivateThread = Boolean(
+      knownThread && knownThread.isGroup === false
+    );
+
+    // الخاص فقط: يجب أن يطابق معرّف المحادثة ID الشخص نفسه.
+    // لا يكفي تطابق senderID لأن الشخص قد يكتب داخل قروب.
+    const privateOwner = state.privateUserIDs.find(id =>
+      id === threadID &&
+      (!knownThread || knownThread.isGroup === false)
+    ) || "";
+
+    if (privateOwner) {
+      state.privateThreadMap.set(threadID, privateOwner);
+    }
+
+    const selected = state.selectedGroups.has(threadID);
+    const privateTarget = Boolean(privateOwner);
+
+    if (!selected && !privateTarget) {
+      if (typeof event.body === "string" && event.body.trim()) {
+        logActivity(
+          "رسالة واردة لم يتم ربطها بشخص مراقَب: senderID=" +
+          senderID + " | threadID=" + threadID
+        );
+      }
+      return;
+    }
+
     if (state.pausedThreads.has(threadID)) return;
+    if (privateOwner && state.pausedPrivateUsers.has(privateOwner)) return;
     if (typeof event.body !== "string" || !event.body.trim()) return;
 
     // منع تكرار الرسالة إذا أصدرتها المكتبة بأكثر من نوع حدث.
@@ -252,21 +288,23 @@ function attachListener() {
       if (!state.enabled || !state.connected) return;
       if (state.pausedThreads.has(threadID)) return;
 
+      const currentPrivateOwner = state.privateThreadMap.get(threadID) || "";
       const stillSelected = state.selectedGroups.has(threadID);
-      const stillTarget = state.targetUserID &&
-        threadID === state.targetUserID;
+      const stillTarget = currentPrivateOwner &&
+        state.privateUserIDs.includes(currentPrivateOwner);
 
+      if (stillTarget && state.pausedPrivateUsers.has(currentPrivateOwner)) return;
       if (!stillSelected && !stillTarget) return;
 
       try {
-        await enqueueSend(state.message, threadID);
+        await enqueueSend(state.message, threadID, currentPrivateOwner);
         logActivity("تم إرسال رد كامل في المحادثة: " + threadID);
       } catch (error) {
         logActivity("تعذر إرسال الرد: " + safeError(error));
       }
     }, state.delay * 1000);
 
-    state.timers.set(messageID, { timer, threadID });
+    state.timers.set(messageID, { timer, threadID, senderID, privateOwner });
   };
 
   mqtt.on("message", handleMessage);
@@ -293,22 +331,47 @@ function attachListener() {
   return mqtt;
 }
 
+async function sendStartupNoticeToPrivateUsers(userIDs) {
+  const notice = "تم البدء بنجاح، QUASAR يعمل الآن.";
+
+  for (const rawID of userIDs) {
+    const userID = String(rawID);
+
+    if (state.pausedPrivateUsers.has(userID)) {
+      logActivity("تم تخطي إشعار البدء لشخص متوقف: " + userID);
+      continue;
+    }
+
+    try {
+      await state.api.sendMessage(notice, userID);
+      logActivity("تم إرسال إشعار بدء التشغيل مباشرةً إلى: " + userID);
+    } catch (error) {
+      logActivity(
+        "تعذر إرسال إشعار البدء مباشرةً إلى " +
+        userID + ": " + safeError(error)
+      );
+    }
+  }
+}
+
 async function start(options = {}) {
   if (!state.connected || !state.api) {
     throw new Error("اربط الحساب أولاً");
   }
 
-  if (state.enabled) {
-    throw new Error("الرد التلقائي يعمل بالفعل");
-  }
-
   const message = options.message;
   const delay = Number(options.delay);
   const selectedGroups = options.selectedGroups;
-  const targetUserID = String(options.targetUserID || "").trim();
+  const suppliedIDs = Array.isArray(options.privateUserIDs)
+    ? options.privateUserIDs
+    : (options.targetUserID ? [options.targetUserID] : []);
 
-  if (typeof message !== "string" || !message.trim() || message.length > 100000) {
-    throw new Error("اكتب رسالة صحيحة لا تتجاوز 100000 حرف");
+  const privateUserIDs = [...new Set(
+    suppliedIDs.map(id => String(id || "").trim()).filter(Boolean)
+  )];
+
+  if (typeof message !== "string" || !message.trim()) {
+    throw new Error("اكتب رسالة رد صحيحة");
   }
 
   if (!Number.isInteger(delay) || delay < 5 || delay > 3600) {
@@ -319,6 +382,11 @@ async function start(options = {}) {
     throw new Error("قائمة المحادثات غير صالحة");
   }
 
+  if (privateUserIDs.length > 4 ||
+      privateUserIDs.some(id => !/^\d{5,30}$/.test(id))) {
+    throw new Error("أدخل أربعة IDs صحيحة كحد أقصى");
+  }
+
   const available = new Set(state.groups.map(group => group.id));
   const chosen = [...new Set(selectedGroups.map(String))];
 
@@ -326,14 +394,25 @@ async function start(options = {}) {
     throw new Error("توجد محادثات غير صالحة في الاختيار");
   }
 
-  if (chosen.length === 0 && !/^\d{5,30}$/.test(targetUserID)) {
-    throw new Error("اختر محادثة واحدة أو أدخل ID شخص صحيحًا");
+  if (chosen.length === 0 && privateUserIDs.length === 0) {
+    throw new Error("اختر محادثة أو أدخل ID شخص واحد على الأقل");
   }
 
+  // تحديث مباشر للنص والتأخير والاختيارات أثناء التشغيل.
   state.message = message;
   state.delay = delay;
   state.selectedGroups = new Set(chosen);
-  state.targetUserID = targetUserID;
+  state.privateUserIDs = privateUserIDs;
+  state.targetUserID = privateUserIDs[0] || "";
+
+  for (const id of [...state.pausedPrivateUsers]) {
+    if (!privateUserIDs.includes(id)) state.pausedPrivateUsers.delete(id);
+  }
+
+  if (state.enabled) {
+    logActivity("تم تحديث نص الرد والتأخير والمحادثات أثناء التشغيل.");
+    return status();
+  }
 
   try {
     const mqtt = attachListener();
@@ -344,6 +423,11 @@ async function start(options = {}) {
     logActivity("اتصال MQTT جاهز.");
     state.enabled = true;
     logActivity("تم تشغيل الرد التلقائي للمحادثات المختارة.");
+
+    // إشعار البدء يُرسل للخاص المحدد فقط، ولا يُرسل إلى المجموعات.
+    await sendStartupNoticeToPrivateUsers(state.privateUserIDs);
+
+    return status();
   } catch (error) {
     state.enabled = false;
     clearPendingReplies();
@@ -363,7 +447,7 @@ function stop() {
   state.enabled = false;
   clearPendingReplies();
 
-  logActivity("تم إيقاف الرد التلقائي.");
+  logActivity("تم إيقاف الرد التلقائي وإلغاء الردود المؤجلة.");
 }
 
 function setThreadPaused(threadID, paused) {
@@ -393,6 +477,55 @@ function setThreadPaused(threadID, paused) {
   return status();
 }
 
+function setPrivateUserPaused(userID, paused) {
+  const id = String(userID || "").trim();
+
+  if (!state.privateUserIDs.includes(id)) {
+    throw new Error("هذا الشخص غير موجود في قائمة المراقبة");
+  }
+
+  if (paused) {
+    state.pausedPrivateUsers.add(id);
+
+    for (const [messageID, pending] of state.timers.entries()) {
+      if (String(pending.privateOwner || "") === id ||
+          String(pending.senderID || "") === id ||
+          String(pending.threadID) === id ||
+          state.privateThreadMap.get(String(pending.threadID)) === id) {
+        clearTimeout(pending.timer);
+        state.timers.delete(messageID);
+      }
+    }
+
+    logActivity("تم إيقاف مراقبة الشخص: " + id);
+  } else {
+    state.pausedPrivateUsers.delete(id);
+    logActivity("تم استئناف مراقبة الشخص: " + id);
+  }
+
+  return status();
+}
+
+function setAllPrivatePaused(paused) {
+  for (const id of state.privateUserIDs) {
+    if (paused) state.pausedPrivateUsers.add(id);
+    else state.pausedPrivateUsers.delete(id);
+  }
+
+  if (paused) {
+    for (const [messageID, pending] of state.timers.entries()) {
+      if (pending.privateOwner &&
+          state.privateUserIDs.includes(pending.privateOwner)) {
+        clearTimeout(pending.timer);
+        state.timers.delete(messageID);
+      }
+    }
+  }
+
+  logActivity(paused ? "تم إيقاف جميع الأشخاص." : "تم استئناف جميع الأشخاص.");
+  return status();
+}
+
 async function disconnect() {
   stop();
 
@@ -413,6 +546,9 @@ async function disconnect() {
   state.selectedGroups.clear();
   state.pausedThreads.clear();
   state.targetUserID = "";
+  state.privateUserIDs = [];
+  state.pausedPrivateUsers.clear();
+  state.privateThreadMap.clear();
   state.processedMessages.clear();
 
   logActivity("تم فصل الحساب.");
@@ -428,6 +564,8 @@ function status() {
     selectedGroups: [...state.selectedGroups],
     pausedThreads: [...state.pausedThreads],
     targetUserID: state.targetUserID,
+    privateUserIDs: [...state.privateUserIDs],
+    pausedPrivateUsers: [...state.pausedPrivateUsers],
     receivedCount: state.receivedCount,
     sentCount: state.sentCount,
     activity: state.activity.slice(-30).reverse()
@@ -439,6 +577,8 @@ module.exports = {
   start,
   stop,
   setThreadPaused,
+  setPrivateUserPaused,
+  setAllPrivatePaused,
   disconnect,
   status
 };

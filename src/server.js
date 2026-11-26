@@ -168,7 +168,8 @@ app.post("/api/start", auth, async (req, res) => {
       message: req.body?.message,
       delay: req.body?.delay,
       selectedGroups: req.body?.selectedGroups,
-      targetUserID: req.body?.targetUserID
+      targetUserID: req.body?.targetUserID,
+      privateUserIDs: req.body?.privateUserIDs
     });
 
     res.json({ success: true, status: messenger.status() });
@@ -193,6 +194,32 @@ app.post("/api/thread/resume", auth, (req, res) => {
   } catch (error) {
     res.status(400).json({ error: error.message || "تعذر استئناف المحادثة." });
   }
+});
+
+app.post("/api/private/pause", auth, (req, res) => {
+  try {
+    const status = messenger.setPrivateUserPaused(req.body?.userID, true);
+    res.json({ success: true, status });
+  } catch (error) {
+    res.status(400).json({ error: error.message || "تعذر إيقاف الشخص." });
+  }
+});
+
+app.post("/api/private/resume", auth, (req, res) => {
+  try {
+    const status = messenger.setPrivateUserPaused(req.body?.userID, false);
+    res.json({ success: true, status });
+  } catch (error) {
+    res.status(400).json({ error: error.message || "تعذر استئناف الشخص." });
+  }
+});
+
+app.post("/api/private/pause-all", auth, (req, res) => {
+  res.json({ success: true, status: messenger.setAllPrivatePaused(true) });
+});
+
+app.post("/api/private/resume-all", auth, (req, res) => {
+  res.json({ success: true, status: messenger.setAllPrivatePaused(false) });
 });
 
 app.post("/api/stop", auth, (req, res) => {

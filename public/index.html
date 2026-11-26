@@ -83,11 +83,16 @@ small{color:#8594ad}
 <textarea id="message" placeholder="اكتب أو الصق رسالتك كاملة هنا..."></textarea>
 <label>تأخير الرد بالثواني</label>
 <input id="delay" type="number" min="5" max="3600" value="5">
-<label>ID الشخص للمراقبة في الخاص (اختياري)</label>
-<input id="targetUserID" type="text" inputmode="numeric" placeholder="أدخل Facebook ID للشخص">
+<h2 style="margin-top:20px">مراقبة الأشخاص في الخاص (حتى 4 أشخاص)</h2>
+<p class="muted">أدخل ID شخص واحد أو أكثر، حتى أربعة أشخاص. لكل شخص زر إيقاف واستئناف مستقل.</p>
+<div id="privateTargets"></div>
 <div class="actions">
-<button onclick="startBot()">تشغيل البوت</button>
-<button class="danger" onclick="stopBot()">إيقاف البوت بالكامل</button>
+<button class="secondary" onclick="pauseAllPrivate()">إيقاف الأشخاص المحددين</button>
+<button onclick="resumeAllPrivate()">استئناف الأشخاص المحددين</button>
+</div>
+<div class="actions">
+<button onclick="startBot()">تشغيل الكل / حفظ التعديلات</button>
+<button class="danger" onclick="stopBot()">إيقاف الكل</button>
 </div>
 <div class="actions">
 <span class="status">الرسائل المستقبلة: <b id="receivedCount">0</b></span>
@@ -124,6 +129,8 @@ const $ = id => document.getElementById(id);
 let groups = [];
 let selected = [];
 let pausedThreads = [];
+let privateUserIDs = [];
+let pausedPrivateUsers = [];
 
 async function api(url, options={}) {
   const r = await fetch(url, {
@@ -188,10 +195,17 @@ async function loadStatus(){
     groups=d.groups || [];
     selected=d.selectedGroups || [];
     pausedThreads=d.pausedThreads || [];
+    privateUserIDs=d.privateUserIDs || [];
+    pausedPrivateUsers=d.pausedPrivateUsers || [];
 
     $('message').value=d.message || '';
     $('delay').value=d.delay || 5;
-    $('targetUserID').value=d.targetUserID || '';
+
+    for(let i=0;i<4;i++){
+      const field=$('privateUser'+(i+1));
+      if(field && document.activeElement!==field)
+        field.value=privateUserIDs[i] || '';
+    }
 
     $('connection').textContent=d.connected?'متصل':'غير متصل';
     $('connection').className='status'+(d.connected?' on':'');
@@ -199,8 +213,9 @@ async function loadStatus(){
     $('sentCount').textContent=d.sentCount || 0;
 
     renderGroups();
+    renderPrivateTargets();
 
-    $('activity').innerHTML=d.activity.length
+    $('activity').innerHTML=(d.activity || []).length
       ?d.activity.map(x=>'<div class="entry">'+escapeHtml(x.message||'نشاط')+'</div>').join('')
       :'لا يوجد نشاط حتى الآن.';
   }catch(e){
@@ -239,6 +254,59 @@ function renderGroups(){
     :'<p class="muted">لم يتم تحميل المحادثات بعد.</p>';
 }
 
+function renderPrivateTargets(){
+  const root=$('privateTargets');
+  if(!root) return;
+
+  const typedValues=Array.from({length:4},(_,i)=>{
+    const field=$('privateUser'+(i+1));
+    return field ? field.value : (privateUserIDs[i] || '');
+  });
+
+  root.innerHTML=Array.from({length:4},(_,i)=>{
+    const id=typedValues[i] || '';
+    const paused=pausedPrivateUsers.includes(id);
+    return `<div class="card" style="padding:12px;margin-top:10px">
+      <label>الشخص ${i+1} - Facebook ID</label>
+      <input id="privateUser${i+1}" type="text" inputmode="numeric"
+        value="${escapeHtml(id)}" placeholder="أدخل ID الشخص ${i+1}">
+      <div class="actions">
+        <button class="${paused?'':'danger'}" ${id?'':'disabled'}
+          onclick="togglePrivateUser('${escapeHtml(id)}',${paused?'false':'true'})">
+          ${paused?'استئناف هذا الشخص':'إيقاف هذا الشخص'}
+        </button>
+        <span class="status">${!id?'غير محدد':paused?'متوقف':'قيد المراقبة'}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function togglePrivateUser(userID, pause){
+  try{
+    await api(pause?'/api/private/pause':'/api/private/resume',{
+      method:'POST',
+      body:JSON.stringify({userID})
+    });
+    await loadStatus();
+  }catch(e){$('result').textContent=e.message}
+}
+
+async function pauseAllPrivate(){
+  try{
+    await api('/api/private/pause-all',{method:'POST'});
+    $('result').textContent='تم إيقاف الأشخاص المحددين.';
+    await loadStatus();
+  }catch(e){$('result').textContent=e.message}
+}
+
+async function resumeAllPrivate(){
+  try{
+    await api('/api/private/resume-all',{method:'POST'});
+    $('result').textContent='تم استئناف الأشخاص المحددين.';
+    await loadStatus();
+  }catch(e){$('result').textContent=e.message}
+}
+
 function toggleGroup(el){
   if(el.checked){
     if(!selected.includes(el.value)) selected.push(el.value);
@@ -255,7 +323,9 @@ async function startBot(){
         message:$('message').value,
         delay:Number($('delay').value),
         selectedGroups:selected,
-        targetUserID:$('targetUserID').value.trim()
+        privateUserIDs:Array.from({length:4},(_,i)=>
+          $('privateUser'+(i+1)).value.trim()
+        ).filter(Boolean)
       })
     });
     $('result').textContent='تم تشغيل البوت بنجاح.';
